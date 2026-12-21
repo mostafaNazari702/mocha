@@ -1,0 +1,98 @@
+name: cov
+
+on:
+  push:
+    branches:
+      - cov-check
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["20.19.4", "22.18.0", "24.6.0", "26.8.2"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: "npm"
+      - run: npm ci --ignore-scripts
+      - name: Install c8 and mcr
+        run: |
+          npm i --prefix "$RUNNER_TEMP/c8" --ignore-scripts --no-audit --no-fund c8@12 monocart-coverage-reports@2
+          npm i --prefix "$RUNNER_TEMP/mcr" --ignore-scripts --no-audit --no-fund monocart-coverage-reports@3
+          cat > "$RUNNER_TEMP/mcr.config.mjs" <<'EOF'
+          export default {
+            outputDir: "out/mcr",
+            reports: ["json-summary"],
+            entryFilter: { "**/node_modules/**": false, "**/lib/**": true, "**/bin/**": true, "**/*": false },
+            sourceFilter: { "**/lib/browser/**": false, "**/lib/**": true, "**/bin/**": true, "**/*": false },
+            all: { dir: ["./lib", "./bin"], filter: { "**/lib/browser/**": false, "**/*.{js,cjs}": true, "**/*": false } },
+          };
+          EOF
+      - name: Run unit tests
+        shell: bash
+        run: |
+          specs=("test/unit/**/*.spec.cjs" "test/node-unit/**/*.spec.{cjs,js}")
+          mkdir -p out
+          run() {
+            local tool=$1
+            shift
+            local code=0
+            "$@" > "out/$tool.log" 2>&1 || code=$?
+            echo "$tool: exit $code"
+            grep -E "^ +[0-9]+ (passing|failing)|^\w*Error" "out/$tool.log" | head -3 || true
+          }
+          run node node bin/mocha.js --forbid-only "${specs[@]}"
+          run nyc npm run test-node:unit
+          npx nyc report --reporter=json-summary --report-dir=out/nyc
+          run c8 "$RUNNER_TEMP/c8/node_modules/.bin/c8" --experimental-monocart --reporter=json-summary --reporter=lcovonly --report-dir=out/c8 node bin/mocha.js --forbid-only "${specs[@]}"
+          run mcr "$RUNNER_TEMP/mcr/node_modules/.bin/mcr" -c "$RUNNER_TEMP/mcr.config.mjs" -- node bin/mocha.js --forbid-only "${specs[@]}"
+      - run: node scripts/cov-table.js out >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: c8-${{ matrix.node }}
+          path: out/c8/lcov.info
+          retention-days: 30
+
+  merge:
+    name: merge c8 reports
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: unit
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - uses: actions/download-artifact@v8
+        with:
+          path: reports
+          pattern: c8-*
+      - name: Merge
+        shell: bash
+        run: |
+          {
+            echo '### c8 + mcr 2 reports, one by one and merged'
+            echo '```text'
+            for d in reports/*/; do
+              echo "$(basename "$d")"
+              node scripts/merge-coverage.js "$d" "out/$(basename "$d").info" | tail -3
+            done
+            echo "all merged"
+            node scripts/merge-coverage.js reports out/all.info | tail -3
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
